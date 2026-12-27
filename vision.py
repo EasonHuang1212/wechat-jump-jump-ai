@@ -404,7 +404,21 @@ def compute_foreground_mask(canvas, bg, pmask):
     diff_sh = np.max(np.abs(c_f - shadow_rgb), axis=2)
     is_shadow = (diff_sh <= 4.5)
 
-    fg[y0:y1, 3:W - 3] = (diff_bg > 10.0) & (~is_shadow) & (~pmask[y0:y1, 3:W - 3])
+    # Exact optical Three.js translucent white water ripple over background:
+    #   c = (1 - alpha) * bg + alpha * 255 = bg + alpha * (255 - bg)
+    # Chroma-aware caps preserve light-grey blocks on neutral-grey backgrounds while erasing 100%
+    # of faint residual water-ripple rings on all colored backgrounds (even on a single raw frame!).
+    d_w = 255.0 - bg_3d
+    denom = np.sum(d_w * d_w, axis=2) + 1e-6
+    alpha = np.sum((c_f - bg_3d) * d_w, axis=2) / denom
+    pred_rip = bg_3d + alpha[:, :, None] * d_w
+    err_rip = np.max(np.abs(c_f - pred_rip), axis=2)
+    bg_chroma = np.max(bg_3d, axis=2) - np.min(bg_3d, axis=2)
+    alpha_max = np.where(bg_chroma >= 10.0, 0.52, 0.30)
+    diff_cap = np.where(bg_chroma >= 10.0, 52.0, 22.0)
+    is_ripple = (alpha >= 0.04) & (alpha <= alpha_max) & (err_rip <= 3.5) & (diff_bg <= diff_cap)
+
+    fg[y0:y1, 3:W - 3] = (diff_bg > 10.0) & (~is_shadow) & (~is_ripple) & (~pmask[y0:y1, 3:W - 3])
     return fg
 
 

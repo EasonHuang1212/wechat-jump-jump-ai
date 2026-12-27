@@ -467,7 +467,7 @@ class JumpBotEngine:
         for _ in range(7):
             if len(frames) >= 4:
                 break
-            if not self.interruptible_sleep(0.055):
+            if not self.interruptible_sleep(0.080):
                 break
             try:
                 fi, gi = vis.capture_window_rgb(hwnd)
@@ -610,8 +610,14 @@ class JumpBotEngine:
         elapsed_ms = (time.perf_counter() - t_rel) * 1000.0
         if best_seen is not None and not vis.is_game_over_overlay(cur):
             px, py, pscore, pmask = self.piece_det.detect(cur)
-            if pscore >= 0.64:
-                return cur, geom, px, py, pscore, pmask, False, elapsed_ms
+            if pscore >= 0.78:
+                # Confirm piece is genuinely stationary upright (not mid-fall or yellow-block false match!)
+                if self.interruptible_sleep(0.08):
+                    c_chk, g_chk = vis.capture_window_rgb(hwnd)
+                    if not vis.is_game_over_overlay(c_chk):
+                        px2, py2, psc2, pm2 = self.piece_det.detect(c_chk)
+                        if psc2 >= 0.78 and math.hypot(px2 - px, py2 - py) < 1.5:
+                            return c_chk, g_chk, px2, py2, psc2, pm2, False, (time.perf_counter() - t_rel) * 1000.0
         return cur, geom, px, py, pscore, pmask, True, elapsed_ms
 
     def _post_landing_wait_and_monitor(self, hwnd, landed_frame, landed_geom, px, py, is_egg, egg_reason):
@@ -720,6 +726,7 @@ class JumpBotEngine:
             self._push_stats()
 
     def _run_loop_body(self, single_step, carry):
+        close_recheck_done = False
         while not self.stop_event.is_set():
             if self.pause_event.is_set():
                 ic.restore_all_no_activate()
@@ -767,7 +774,7 @@ class JumpBotEngine:
                         pscore = 0.0
                         break
                     px, py, pscore, pmask = self.piece_det.detect(canvas)
-                    if pscore >= 0.68:
+                    if pscore >= 0.74:
                         break
                     self.interruptible_sleep(0.08)
 
@@ -776,7 +783,7 @@ class JumpBotEngine:
 
                 bg = vis.estimate_background(canvas)
                 cur_score = vis.read_score(canvas, bg)
-                if pscore is None or pscore < 0.68:
+                if pscore is None or pscore < 0.74:
                     im = render_overlay(canvas, None, None, None, None, "结算界面 / 未检测到棋子", self.last_score, self.cfg.k)
                     self.emit("frame", image=im)
                     if self.cfg.auto_retry and not single_step:
@@ -820,6 +827,16 @@ class JumpBotEngine:
                 self.log(f"⚠️ 异常距离 d={d_iso:.1f}（可能受特效干扰），跳过本帧重检", "warn")
                 self.interruptible_sleep(0.15)
                 continue
+
+            # Extra safety guard: if target is ultra-close (d < 78px) AND only low-confidence
+            # (not white_dot / top_face / sil_both), wait 0.38s for any fading ripple to vanish & recheck ONCE!
+            if d_iso < 78.0 and target["method"] not in ("white_dot", "top_face", "sil_both") and not close_recheck_done:
+                close_recheck_done = True
+                self.log(f"🔎 超近低置信目标 d={d_iso:.1f} [{target['method']}]，等待 0.38s 重检防波纹干扰", "warn")
+                self.interruptible_sleep(0.38)
+                carry = None
+                continue
+            close_recheck_done = False
 
             # Compute exact parabolic-inverse hold duration (fixes ultra-long d > 395px overshoots!)
             hold_ms = self._compute_hold_ms(d_iso, canvas.shape[1])
@@ -945,7 +962,7 @@ class JumpBotEngine:
                         self._update_physics_calibration(d_actual, actual_ms, is_bullseye)
 
             post_cv_ms = (time.perf_counter() - t_post) * 1000.0
-            if p2score >= 0.70 and final_fg is not None and not vis.is_game_over_overlay(final_canvas):
+            if p2score >= 0.76 and final_fg is not None and not vis.is_game_over_overlay(final_canvas):
                 carry = {
                     "canvas": final_canvas, "geom": final_geom,
                     "px": p2x, "py": p2y, "pscore": p2score, "pmask": p2mask,
