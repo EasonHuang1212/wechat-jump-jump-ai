@@ -101,6 +101,7 @@ class JumpBotEngine:
         self.streak = 0
         self.eggs_triggered = 0
         self.state = "idle"  # idle / running / paused
+        self.gui_visible = True  # False when GUI is minimized -> skip overlay rendering for ~0% GUI CPU!
 
         # Dedicated background thread for idle preview (NEVER blocks Tkinter main thread!)
         self.preview_thread = threading.Thread(target=self._preview_loop, daemon=True)
@@ -112,25 +113,29 @@ class JumpBotEngine:
     def shutdown(self):
         self.stop_event.set()
         self.app_closed_event.set()
+        self.preview_dirty_event.set()
         ic.restore_all_no_activate()
 
     def _preview_loop(self):
         while not self.app_closed_event.is_set():
-            if self.state == "running":
+            if self.state == "running" or not self.gui_visible:
                 self._last_preview_thumb = None
-                time.sleep(0.25)
+                self.preview_dirty_event.wait(0.35)
+                self.preview_dirty_event.clear()
                 continue
             try:
                 hwnd = ic.find_jump_window()
                 if hwnd is None:
                     self._last_preview_thumb = None
                     self.emit("preview_status", text="未检测到「跳一跳」窗口")
-                    time.sleep(0.6)
+                    self.preview_dirty_event.wait(0.65)
+                    self.preview_dirty_event.clear()
                     continue
                 if ic.is_window_minimized(hwnd):
                     self._last_preview_thumb = None
                     self.emit("preview_status", text="窗口已最小化，请还原")
-                    time.sleep(0.6)
+                    self.preview_dirty_event.wait(0.65)
+                    self.preview_dirty_event.clear()
                     continue
 
                 canvas, geom = vis.capture_window_rgb(hwnd)
@@ -139,7 +144,7 @@ class JumpBotEngine:
                 if (not force) and (self._last_preview_thumb is not None) and (thumb.shape == self._last_preview_thumb.shape):
                     if float(np.mean(np.abs(thumb - self._last_preview_thumb))) < 0.8:
                         # Screen unchanged -> skip heavy CV and UI redraw completely!
-                        time.sleep(0.35)
+                        self.preview_dirty_event.wait(0.55)
                         continue
                 self.preview_dirty_event.clear()
                 self._last_preview_thumb = thumb
@@ -150,7 +155,7 @@ class JumpBotEngine:
                 self.emit("preview_status", text=status)
             except Exception as e:
                 self.emit("preview_status", text=f"预览等待: {e}")
-            time.sleep(0.35)
+            self.preview_dirty_event.wait(0.55)
 
     def _analyze_preview_frame(self, canvas):
         px, py, pscore, pmask = self.piece_det.detect(canvas)
@@ -662,6 +667,7 @@ class JumpBotEngine:
         t_mon_start = time.perf_counter()
         max_mon = max(1.5, float(self.cfg.egg_timeout_s))
         roi_change_streak = 0
+        last_ui_frame_ts = 0.0
 
         while (time.perf_counter() - t_mon_start) < max_mon:
             if self.stop_event.is_set():
@@ -699,12 +705,15 @@ class JumpBotEngine:
             else:
                 roi_change_streak = 0
 
-            im = render_overlay(
-                cur, px, py, None, None,
-                f"🥚 等待彩蛋激活 {time.perf_counter()-t_land:.1f}s/{max_mon:.1f}s (分:{base_score})",
-                base_score, self.cfg.k,
-            )
-            self.emit("frame", image=im)
+            now_ts = time.perf_counter()
+            if self.gui_visible and (now_ts - last_ui_frame_ts) >= 0.45:
+                last_ui_frame_ts = now_ts
+                im = render_overlay(
+                    cur, px, py, None, None,
+                    f"🥚 等待彩蛋激活 {now_ts-t_land:.1f}s/{max_mon:.1f}s (分:{base_score})",
+                    base_score, self.cfg.k,
+                )
+                self.emit("frame", image=im)
 
         elapsed = time.perf_counter() - t_land
         self.log(f"⏱ 彩蛋监测 {elapsed:.1f}s 未检测到额外加分 [{egg_reason}]，继续下一步", "warn")
@@ -843,13 +852,16 @@ class JumpBotEngine:
 
             egg_tag = f" 🥚{target['egg_reason']}" if target["is_egg"] else ""
             status_txt = f"R{self.rounds} #{self.jumps + 1} 蓄力 {hold_ms:.0f}ms d={d_iso:.1f} ({target['method']}){egg_tag}"
-            im = render_overlay(canvas, px, py, cur_c, target, status_txt, self.last_score, self.cfg.k)
-            self.emit("frame", image=im)
+            im = None
+            if self.gui_visible:
+                im = render_overlay(canvas, px, py, cur_c, target, status_txt, self.last_score, self.cfg.k)
+                self.emit("frame", image=im)
             self.set_state("running", status_txt)
 
             # Execute jump!
             pre_score = self.last_score
             pre_canvas_ref = canvas
+            pre_im_args = (canvas, px, py, cur_c, target, status_txt, self.last_score, self.cfg.k)
             pre_im_ref = im
             if self.cfg.use_background_click:
                 actual_ms, _ = ic.background_press_and_hold(hwnd, hold_ms, stop_event=self.stop_event)
@@ -867,9 +879,12 @@ class JumpBotEngine:
                 break
             land_canvas, land_geom, p2x, p2y, p2score, p2mask, is_over, settle_ms = res
             if is_over:
+                if pre_im_ref is None:
+                    pre_im_ref = render_overlay(*pre_im_args)
                 self._save_tricky_debug(pre_canvas_ref, pre_im_ref, f"FAIL_r{self.rounds}_j{self.jumps}")
-                im_over = render_overlay(land_canvas, None, None, None, None, "掉落 / 准备重开", self.last_score, self.cfg.k)
-                self.emit("frame", image=im_over)
+                if self.gui_visible:
+                    im_over = render_overlay(land_canvas, None, None, None, None, "掉落 / 准备重开", self.last_score, self.cfg.k)
+                    self.emit("frame", image=im_over)
                 self.log(
                     f"💥 第 {self.rounds} 局第 #{self.jumps} 跳掉落 (d={d_iso:.1f}, t={actual_ms:.0f}ms)，本局得分: {self.last_score} (最高: {self.best_score})",
                     "err",
@@ -888,9 +903,12 @@ class JumpBotEngine:
             # Guard: if piece fell/tipped off during post-landing wait and Game Over appeared,
             # handle it IMMEDIATELY here (never carry a Game Over frame into the next jump!).
             if vis.is_game_over_overlay(final_canvas):
+                if pre_im_ref is None:
+                    pre_im_ref = render_overlay(*pre_im_args)
                 self._save_tricky_debug(pre_canvas_ref, pre_im_ref, f"FAIL_r{self.rounds}_j{self.jumps}")
-                im_over = render_overlay(final_canvas, None, None, None, None, "掉落 / 准备重开", self.last_score, self.cfg.k)
-                self.emit("frame", image=im_over)
+                if self.gui_visible:
+                    im_over = render_overlay(final_canvas, None, None, None, None, "掉落 / 准备重开", self.last_score, self.cfg.k)
+                    self.emit("frame", image=im_over)
                 self.log(
                     f"💥 第 {self.rounds} 局第 #{self.jumps} 跳落稳后倾倒掉落 (d={d_iso:.1f}, t={actual_ms:.0f}ms)，本局得分: {self.last_score} (最高: {self.best_score})",
                     "err",
@@ -937,8 +955,12 @@ class JumpBotEngine:
                 self.streak += 1
             elif delta_jump == 1:
                 self.streak = 0
+                if pre_im_ref is None:
+                    pre_im_ref = render_overlay(*pre_im_args)
                 self._save_tricky_debug(pre_canvas_ref, pre_im_ref, f"edge_j{self.jumps}_hw{int(target['half_w'])}")
             elif target["half_w"] < 55.0:
+                if pre_im_ref is None:
+                    pre_im_ref = render_overlay(*pre_im_args)
                 self._save_tricky_debug(pre_canvas_ref, pre_im_ref, f"small_j{self.jumps}_hw{int(target['half_w'])}")
 
             if final_score is not None:
