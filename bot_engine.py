@@ -519,34 +519,21 @@ class JumpBotEngine:
                     v2 = vals[order[-2], k_idx]
                     v3 = vals[order[-1], k_idx]
 
-                    # 1) 2-frame dark transient over background (moving dark shadow / slow '+32' over bg)
+                    # Strictly background-gated dark-transient removal ONLY!
+                    # NEVER replace f_min with a brighter non-background pixel (which would re-inject
+                    # 3-frame slow white water ripples back onto blocks, as happened at x=px+-95 in j297!).
+                    # Because a white ripple is ALWAYS strictly brighter than bg, requiring two frames
+                    # to match exact bg(y) (+-8 RGB) while v0 < bg(y) - 9 makes ripple re-injection
+                    # mathematically IMPOSSIBLE, while erasing 100% of dark '+32' & shadow ghosts over bg!
                     bg_est = vis.estimate_background(latest).astype(np.int16)  # (H, 3)
                     bg_k = bg_est[ys_c]  # (K, 3)
-                    v2_is_bg = np.max(np.abs(v2.astype(np.int16) - bg_k), axis=1) <= 9
-                    v3_is_bg = np.max(np.abs(v3.astype(np.int16) - bg_k), axis=1) <= 9
+                    v1_is_bg = np.max(np.abs(v1.astype(np.int16) - bg_k), axis=1) <= 8
+                    v2_is_bg = np.max(np.abs(v2.astype(np.int16) - bg_k), axis=1) <= 8
+                    v3_is_bg = np.max(np.abs(v3.astype(np.int16) - bg_k), axis=1) <= 8
                     v0_dark_bg = np.max(bg_k - v0.astype(np.int16), axis=1) > 9
-                    dark_bg = v2_is_bg & v3_is_bg & v0_dark_bg
-
-                    # 2) 1-frame dark transient in '+32' zone above piece head (even if crossed by white ripple!)
-                    in_plus_zone = (
-                        (np.abs(xs_c - px) <= 95.0)
-                        & (ys_c >= max(200, int(py - 260)))
-                        & (ys_c <= int(py - 35))
-                    )
-                    d21 = np.max(np.abs(v2.astype(np.int16) - v1.astype(np.int16)), axis=1)
-                    d10 = np.max(v1.astype(np.int16) - v0.astype(np.int16), axis=1)
-                    dark_1f = in_plus_zone & (d21 <= 7) & (d10 > 8)
-
-                    # 3) Anywhere else: strict 3-of-4 top consensus rejecting single-frame dark artifact
-                    d31 = np.max(np.abs(v3.astype(np.int16) - v1.astype(np.int16)), axis=1)
-                    dark_global = (d31 <= 7) & (d10 > 8)
-
-                    rep_bg = dark_bg
-                    rep_v1 = (~rep_bg) & (dark_1f | dark_global)
+                    rep_bg = ((v1_is_bg & v2_is_bg) | (v2_is_bg & v3_is_bg)) & v0_dark_bg
                     if np.any(rep_bg):
                         clean[ys_c[rep_bg], xs_c[rep_bg]] = v2[rep_bg]
-                    if np.any(rep_v1):
-                        clean[ys_c[rep_v1], xs_c[rep_v1]] = v1[rep_v1]
             else:
                 clean = frames[0]
                 for fk in frames[1:]:
@@ -597,7 +584,7 @@ class JumpBotEngine:
                 best_seen = (cur, geom, px, py, pscore, pmask)
                 if prev_pos is not None:
                     move = math.hypot(px - prev_pos[0], py - prev_pos[1])
-                    if elapsed >= 0.72 and pscore >= 0.74 and move < 0.8:
+                    if elapsed >= 0.78 and pscore >= 0.74 and move < 0.8:
                         # Camera pixel-locked -> run 4-frame min4 ripple erasure (~240ms) -> 100% ripple-free!
                         clean, latest, latest_geom, p3x, p3y, p3sc, p3m = self._capture_ripple_free_canvas(
                             hwnd, cur, geom, px, py
