@@ -215,7 +215,8 @@ def detect_piece(canvas, tmpl, tmask, foot_dx, foot_dy):
     """Numerically-stable masked ZNCC piece detector (sub-pixel accurate)."""
     H, W, _ = canvas.shape
     ry0, ry1 = int(H * 0.20), int(H * 0.78)
-    roi = canvas[ry0:ry1, :].astype(np.float32)
+    rx0, rx1 = int(W * 0.04), int(W * 0.96)
+    roi = canvas[ry0:ry1, rx0:rx1].astype(np.float32)
 
     roi_s = roi[::2, ::2, :]
     tmpl_s = tmpl[::2, ::2, :]
@@ -257,7 +258,7 @@ def detect_piece(canvas, tmpl, tmask, foot_dx, foot_dy):
     fidx = np.unravel_index(np.argmax(score_map_f), score_map_f.shape)
     best_score = float(score_map_f[fidx])
     ty_best = ry0 + fy0 + int(fidx[0])
-    tx_best = fx0 + int(fidx[1])
+    tx_best = rx0 + fx0 + int(fidx[1])
 
     dy_sub, dx_sub = 0.0, 0.0
     iy, ix = int(fidx[0]), int(fidx[1])
@@ -923,24 +924,34 @@ def detect_target_block(canvas, bg, px, py, pmask, egg_matcher=None, use_heurist
     rx0, ry0 = ray_origin if ray_origin is not None else (px, py)
     ty_ray = ry0 - abs(tx_est - rx0) * TAN30
 
-    # NEVER let an untrusted/off-center ray override a geometrically-perfect symmetric sil_both
-    # (like Rubik's cube in 134128 where all 3 corners were pixel-perfect!).
-    if method == "top_face" or sil_is_clean:
-        ray_tol = 22.0 if not trust_ray else 14.0
+    # Physically valid top-face vertical interior for a block with vertex top_y and width half_w:
+    # Center MUST sit strictly inside the top face (never pulled up onto top_y corner as in 165344!).
+    ty_min_valid = top_y + max(12.0, half_w * 0.38)
+    ty_max_valid = top_y + max(28.0, half_w * 0.80)
+    est_in_valid = (ty_min_valid <= ty_est <= ty_max_valid)
+    ray_in_valid = (ty_min_valid <= ty_ray <= ty_max_valid)
+
+    # NEVER let an off-center/height-shifted ray override a geometrically-clean sil_both or top_face
+    # that already sits squarely inside the valid isometric top face!
+    if (method == "top_face" or sil_is_clean) and est_in_valid:
+        ray_tol = 28.0 if not trust_ray else 24.0
     elif half_w < 68.0 or trust_ray:
-        ray_tol = 7.0 if trust_ray else 12.0
+        ray_tol = 8.0 if trust_ray else 12.0
     else:
         ray_tol = 16.0
 
     if abs(ty_est - ty_ray) > ray_tol:
-        if abs(ty_sil - ty_ray) < abs(ty_est - ty_ray) and abs(ty_sil - ty_ray) <= ray_tol:
+        if abs(ty_sil - ty_ray) < abs(ty_est - ty_ray) and abs(ty_sil - ty_ray) <= ray_tol and (ty_min_valid <= ty_sil <= ty_max_valid):
             ty_est = ty_sil
             half_w = half_w_sil
             method = "sil_ray_fix"
-        else:
-            ty_est = ty_ray
-            half_w = max(half_w, half_w_sil)
-            method = "ray_clamp"
+        elif not ((method == "top_face" or sil_is_clean) and est_in_valid and not ray_in_valid):
+            # Clamp ray target strictly inside the valid top-face interior so it can NEVER hit top_y corner!
+            ty_clamped = float(np.clip(ty_ray, ty_min_valid, ty_max_valid))
+            if not (est_in_valid and abs(ty_clamped - ty_est) > 18.0 and (method == "top_face" or sil_is_clean)):
+                ty_est = ty_clamped
+                half_w = max(half_w, half_w_sil)
+                method = "ray_clamp"
 
     # Search for white center dot around BOTH (tx_est, ty_est) AND (tx_est, ty_ray)
     # so even if ty_sil was off on a tiny bottle cap, the white dot is still found!

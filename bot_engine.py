@@ -487,10 +487,70 @@ class JumpBotEngine:
                     p1x, p1y = px_i, py_i
                 px, py, psc, pmask = px_i, py_i, psc_i, pm_i
 
-        clean = frames[0]
-        for fk in frames[1:]:
-            if fk.shape == clean.shape:
-                clean = np.minimum(clean, fk)
+        if len(frames) >= 3:
+            # Fast sparse background-aware bidirectional temporal filter (~5ms instead of 160ms!):
+            #  - Compute fast pixel-wise min & max (~3ms) -> only sort the ~3% pixels that actually moved!
+            #  - Bright white water ripples (I > clean) -> pixel-wise min (s0) erases 100%!
+            #  - Dark moving shadows / '+32' over bg (2+ frames == bg, min < bg) -> snap cleanly to s2 (bg)!
+            #  - Dark moving '+32' over blocks (above piece head, middle frames s1==s2 > s0) -> snap to s1!
+            same_shape = [fk for fk in frames if fk.shape == frames[0].shape]
+            if len(same_shape) >= 3:
+                f_min = same_shape[0]
+                f_max = same_shape[0]
+                for fk in same_shape[1:]:
+                    f_min = np.minimum(f_min, fk)
+                    f_max = np.maximum(f_max, fk)
+                clean = f_min.copy()
+                changed = np.max(f_max - f_min, axis=2) > 9
+                changed[:200, :] = False  # top score header always comes from latest frame
+                ys_c, xs_c = np.where(changed)
+                if len(ys_c) > 0:
+                    vals = np.stack([fk[ys_c, xs_c] for fk in same_shape], axis=0)  # (N, K, 3)
+                    lum = (0.3 * vals[:, :, 0] + 0.6 * vals[:, :, 1] + 0.1 * vals[:, :, 2])
+                    order = np.argsort(lum, axis=0)  # (N, K)
+                    k_idx = np.arange(len(ys_c))
+                    v0 = vals[order[0], k_idx]
+                    v1 = vals[order[1], k_idx]
+                    v2 = vals[order[-2], k_idx]
+                    v3 = vals[order[-1], k_idx]
+
+                    # 1) 2-frame dark transient over background (moving dark shadow / slow '+32' over bg)
+                    bg_est = vis.estimate_background(latest).astype(np.int16)  # (H, 3)
+                    bg_k = bg_est[ys_c]  # (K, 3)
+                    v2_is_bg = np.max(np.abs(v2.astype(np.int16) - bg_k), axis=1) <= 9
+                    v3_is_bg = np.max(np.abs(v3.astype(np.int16) - bg_k), axis=1) <= 9
+                    v0_dark_bg = np.max(bg_k - v0.astype(np.int16), axis=1) > 9
+                    dark_bg = v2_is_bg & v3_is_bg & v0_dark_bg
+
+                    # 2) 1-frame dark transient in '+32' zone above piece head (even if crossed by white ripple!)
+                    in_plus_zone = (
+                        (np.abs(xs_c - px) <= 95.0)
+                        & (ys_c >= max(200, int(py - 260)))
+                        & (ys_c <= int(py - 35))
+                    )
+                    d21 = np.max(np.abs(v2.astype(np.int16) - v1.astype(np.int16)), axis=1)
+                    d10 = np.max(v1.astype(np.int16) - v0.astype(np.int16), axis=1)
+                    dark_1f = in_plus_zone & (d21 <= 7) & (d10 > 8)
+
+                    # 3) Anywhere else: strict 3-of-4 top consensus rejecting single-frame dark artifact
+                    d31 = np.max(np.abs(v3.astype(np.int16) - v1.astype(np.int16)), axis=1)
+                    dark_global = (d31 <= 7) & (d10 > 8)
+
+                    rep_bg = dark_bg
+                    rep_v1 = (~rep_bg) & (dark_1f | dark_global)
+                    if np.any(rep_bg):
+                        clean[ys_c[rep_bg], xs_c[rep_bg]] = v2[rep_bg]
+                    if np.any(rep_v1):
+                        clean[ys_c[rep_v1], xs_c[rep_v1]] = v1[rep_v1]
+            else:
+                clean = frames[0]
+                for fk in frames[1:]:
+                    if fk.shape == clean.shape:
+                        clean = np.minimum(clean, fk)
+        elif len(frames) == 2 and frames[1].shape == frames[0].shape:
+            clean = np.minimum(frames[0], frames[1])
+        else:
+            clean = latest
         # Keep top score header from latest single frame so changing dark digits never double-expose
         if clean is not latest and clean.shape == latest.shape:
             clean = clean.copy()
@@ -808,9 +868,25 @@ class JumpBotEngine:
                 hwnd, land_canvas, land_geom, p2x, p2y, target["is_egg"], target["egg_reason"]
             )
 
+            # Guard: if piece fell/tipped off during post-landing wait and Game Over appeared,
+            # handle it IMMEDIATELY here (never carry a Game Over frame into the next jump!).
+            if vis.is_game_over_overlay(final_canvas):
+                self._save_tricky_debug(pre_canvas_ref, pre_im_ref, f"FAIL_r{self.rounds}_j{self.jumps}")
+                im_over = render_overlay(final_canvas, None, None, None, None, "掉落 / 准备重开", self.last_score, self.cfg.k)
+                self.emit("frame", image=im_over)
+                self.log(
+                    f"💥 第 {self.rounds} 局第 #{self.jumps} 跳落稳后倾倒掉落 (d={d_iso:.1f}, t={actual_ms:.0f}ms)，本局得分: {self.last_score} (最高: {self.best_score})",
+                    "err",
+                )
+                if self.cfg.auto_retry and not single_step:
+                    if self._try_auto_retry(hwnd):
+                        carry = None
+                        continue
+                break
+
             # One-shot auto-archiving: archive newly confirmed egg (or auto-exclude false heuristic) ONCE!
             # Guard: only auto-archive if the jump actually succeeded (not dead on game-over screen!)
-            if self.cfg.auto_archive_eggs and target["is_egg"] and not vis.is_game_over_overlay(final_canvas):
+            if self.cfg.auto_archive_eggs and target["is_egg"]:
                 if not target.get("egg_from_archive", False):
                     if bonus_ok and bonus_delta > 0:
                         arch_name, is_new = self.egg_matcher.archive_confirmed_egg(
@@ -869,7 +945,7 @@ class JumpBotEngine:
                         self._update_physics_calibration(d_actual, actual_ms, is_bullseye)
 
             post_cv_ms = (time.perf_counter() - t_post) * 1000.0
-            if p2score >= 0.70 and final_fg is not None:
+            if p2score >= 0.70 and final_fg is not None and not vis.is_game_over_overlay(final_canvas):
                 carry = {
                     "canvas": final_canvas, "geom": final_geom,
                     "px": p2x, "py": p2y, "pscore": p2score, "pmask": p2mask,

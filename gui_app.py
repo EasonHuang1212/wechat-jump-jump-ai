@@ -2,6 +2,7 @@ import ctypes
 import os
 import queue
 import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox
 from PIL import Image, ImageTk
@@ -403,8 +404,11 @@ class JumpBotGUI:
 
 
 def main():
+    autostart = ("--autostart" in sys.argv)
     root = tk.Tk()
-    JumpBotGUI(root)
+    app = JumpBotGUI(root)
+    if autostart:
+        root.after(450, app._on_start)
     root.mainloop()
 
 
