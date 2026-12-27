@@ -1,0 +1,69 @@
+{
+  "eggs": {
+    "音乐盒_Beki(+30)": {
+      "file": "easter_eggs/音乐盒_Beki(+30).png",
+      "bonus_points": 30,
+      "source": "template",
+      "hits": 0
+    },
+    "音乐盒(+30)": {
+      "file": "easter_eggs/音乐盒(+30).png",
+      "bonus_points": 30,
+      "source": "auto",
+      "hits": 8
+    },
+    "粉红盒子(+20)": {
+      "file": "easter_eggs/粉红盒子(+20).png",
+      "bonus_points": 20,
+      "source": "auto",
+      "hits": 8
+    },
+    "电玩小子(+20)": {
+      "file": "easter_eggs/电玩小子(+20).png",
+      "bonus_points": 20,
+      "source": "auto",
+      "hits": 4
+    },
+    "电玩小子(+20)_2": {
+      "file": "easter_eggs/电玩小子(+20)_2.png",
+      "bonus_points": 20,
+      "source": "auto",
+      "hits": 1
+    },
+    "魔方(+10)": {
+      "file": "easter_eggs/魔方(+10).png",
+      "bonus_points": 10,
+      "source": "template",
+      "hits": 3
+    },
+    "魔方(+10)_2": {
+      "file": "easter_eggs/魔方(+10)_2.png",
+      "bonus_points": 10,
+      "source": "auto",
+      "hits": 2
+    },
+    "微信支付(+5)": {
+      "file": "easter_eggs/微信支付(+5).png",
+      "bonus_points": 5,
+      "source": "auto",
+      "hits": 4
+    }
+  },
+  "non_eggs": {
+    "WUYU_JUTO_非彩蛋": {
+      "file": "non_eggs/WUYU_JUTO_非彩蛋.png",
+      "source": "template",
+      "skips": 0
+    },
+    "非彩蛋_橙色方块": {
+      "file": "non_eggs/非彩蛋_橙色方块.png",
+      "source": "template",
+      "skips": 0
+    },
+    "非彩蛋_橙色方块_2": {
+      "file": "non_eggs/非彩蛋_橙色方块_2.png",
+      "source": "auto",
+      "skips": 1
+    }
+  }
+}
