@@ -28,7 +28,12 @@ HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -49,8 +54,72 @@ class INPUT(ctypes.Structure):
 user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wt.UINT
 user32.SetWindowPos.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.SetWindowPos.restype = wt.BOOL
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.LockSetForegroundWindow.argtypes = [wt.UINT]
+user32.LockSetForegroundWindow.restype = wt.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+user32.AttachThreadInput.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+_NOACTIVATE_ORIG = {}  # hwnd -> original WS_EX_NOACTIVATE bit (bool)
+_NOACTIVATE_LOCK = threading.Lock()
+
+
+def set_window_no_activate(main_hwnd, enable=True):
+    """
+    Toggle Windows WS_EX_NOACTIVATE on the Jump Jump top-level window so Chromium/WeChatAppEx
+    cannot steal foreground focus, raise itself over WeChat, or grab the user's typing caret
+    when receiving background PostMessageW clicks. Always flushed via SWP_FRAMECHANGED and
+    cleanly restored on pause/stop/exit.
+    """
+    if not main_hwnd or not user32.IsWindow(main_hwnd):
+        return False
+    with _NOACTIVATE_LOCK:
+        ex = int(user32.GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE))
+        has_flag = bool(ex & WS_EX_NOACTIVATE)
+        if enable:
+            if main_hwnd not in _NOACTIVATE_ORIG:
+                _NOACTIVATE_ORIG[main_hwnd] = has_flag
+            if not has_flag:
+                user32.SetWindowLongPtrW(main_hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
+                user32.SetWindowPos(
+                    main_hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            return True
+        else:
+            orig_had = _NOACTIVATE_ORIG.pop(main_hwnd, False)
+            if has_flag and not orig_had:
+                user32.SetWindowLongPtrW(main_hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
+                user32.SetWindowPos(
+                    main_hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            return True
+
+
+def restore_all_no_activate():
+    """Restore original WS_EX_NOACTIVATE style on all windows touched by the bot."""
+    with _NOACTIVATE_LOCK:
+        hwnds = list(_NOACTIVATE_ORIG.keys())
+    for h in hwnds:
+        try:
+            set_window_no_activate(h, False)
+        except Exception:
+            pass
 
 
 def find_jump_window():
@@ -127,8 +196,12 @@ LSFW_UNLOCK = 2
 
 
 def _restore_foreground_if_stolen(main_hwnd, fg_before):
-    """If WeChatAppEx managed to steal foreground focus despite LockSetForegroundWindow, restore user's window immediately."""
-    if not fg_before or fg_before == main_hwnd:
+    """
+    Post-release fallback ONLY (never called mid-hold!): if WeChatAppEx still bypassed
+    WS_EX_NOACTIVATE when WeChat was foreground, restore the user's window and tuck
+    Jump Jump neatly behind it without affecting jump timing.
+    """
+    if not fg_before or fg_before == main_hwnd or not user32.IsWindow(fg_before):
         return
     if user32.GetForegroundWindow() != main_hwnd:
         return
@@ -141,6 +214,10 @@ def _restore_foreground_if_stolen(main_hwnd, fg_before):
         if fg_tid and fg_tid != cur_tid:
             user32.AttachThreadInput(cur_tid, fg_tid, True)
         user32.SetForegroundWindow(fg_before)
+        user32.SetWindowPos(
+            main_hwnd, fg_before, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
         if fg_tid and fg_tid != cur_tid:
             user32.AttachThreadInput(cur_tid, fg_tid, False)
         if jump_tid and jump_tid != cur_tid:
@@ -151,15 +228,14 @@ def _restore_foreground_if_stolen(main_hwnd, fg_before):
 
 def background_click_canvas_point(main_hwnd, geom, cx, cy):
     """Click a specific canvas coordinate (e.g. '再玩一局') in the background without stealing cursor OR typing focus."""
+    set_window_no_activate(main_hwnd, True)
     ch, x, y = _canvas_to_child_xy(main_hwnd, geom, cx, cy)
     lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
     fg_before = user32.GetForegroundWindow()
     user32.LockSetForegroundWindow(LSFW_LOCK)
     try:
         user32.PostMessageW(ch, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
-        time.sleep(0.015)
-        _restore_foreground_if_stolen(main_hwnd, fg_before)
-        time.sleep(0.030)
+        time.sleep(0.045)
         user32.PostMessageW(ch, WM_LBUTTONUP, 0, lparam)
         time.sleep(0.010)
         _restore_foreground_if_stolen(main_hwnd, fg_before)
@@ -170,6 +246,7 @@ def background_click_canvas_point(main_hwnd, geom, cx, cy):
 
 def foreground_click_canvas_point(main_hwnd, geom, cx, cy):
     """Fallback foreground click on a canvas coordinate, restoring previous cursor position."""
+    set_window_no_activate(main_hwnd, False)
     old_pt = wt.POINT()
     user32.GetCursorPos(ctypes.byref(old_pt))
     if user32.GetForegroundWindow() != main_hwnd:
@@ -196,9 +273,12 @@ def foreground_click_canvas_point(main_hwnd, geom, cx, cy):
 def background_press_and_hold(main_hwnd, hold_ms, stop_event=None):
     """
     Send mouse press-hold-release directly to Chrome_RenderWidgetHostHWND via PostMessageW.
-    NEVER moves the user's physical mouse cursor and locks SetForegroundWindow so WeChatAppEx
-    cannot steal keyboard/typing caret focus from the user's active application!
+    Uses WS_EX_NOACTIVATE to stop WeChatAppEx from activating/popping over WeChat or stealing
+    typing focus, and keeps the LBUTTONDOWN -> LBUTTONUP hold loop 100% pure (zero mid-hold
+    SetForegroundWindow / AttachThreadInput calls!) so hold timing stays <0.2ms accurate and
+    the game NEVER receives a mid-charge WM_KILLFOCUS / WM_CAPTURECHANGED interruption!
     """
+    set_window_no_activate(main_hwnd, True)
     ch = find_render_child(main_hwnd)
     cr = wt.RECT()
     user32.GetClientRect(ch, ctypes.byref(cr))
@@ -216,8 +296,6 @@ def background_press_and_hold(main_hwnd, hold_ms, stop_event=None):
         user32.PostMessageW(ch, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
         t0 = time.perf_counter()
         target = t0 + hold_ms / 1000.0
-        # Check once at ~15ms whether Chromium bypassed LockSetForegroundWindow
-        checked_fg = False
         while True:
             now = time.perf_counter()
             rem = target - now
@@ -225,9 +303,6 @@ def background_press_and_hold(main_hwnd, hold_ms, stop_event=None):
                 break
             if stop_event is not None and stop_event.is_set():
                 break
-            if (not checked_fg) and (now - t0) >= 0.012:
-                checked_fg = True
-                _restore_foreground_if_stolen(main_hwnd, fg_before)
             if rem > 0.025:
                 time.sleep(min(0.015, rem - 0.018))
             else:
@@ -237,6 +312,7 @@ def background_press_and_hold(main_hwnd, hold_ms, stop_event=None):
                 break
         user32.PostMessageW(ch, WM_LBUTTONUP, 0, lparam)
         actual_ms = (time.perf_counter() - t0) * 1000.0
+        # Only check/restore focus AFTER WM_LBUTTONUP so mid-charge timing & focus are NEVER disturbed!
         _restore_foreground_if_stolen(main_hwnd, fg_before)
     finally:
         user32.LockSetForegroundWindow(LSFW_UNLOCK)
@@ -246,6 +322,7 @@ def background_press_and_hold(main_hwnd, hold_ms, stop_event=None):
 
 def foreground_press_and_hold(main_hwnd, geom, hold_ms, stop_event=None):
     """Fallback SendInput mode: briefly focuses game, presses, and restores user cursor."""
+    set_window_no_activate(main_hwnd, False)
     old_pt = wt.POINT()
     user32.GetCursorPos(ctypes.byref(old_pt))
     old_fg = user32.GetForegroundWindow()

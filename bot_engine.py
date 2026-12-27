@@ -112,6 +112,7 @@ class JumpBotEngine:
     def shutdown(self):
         self.stop_event.set()
         self.app_closed_event.set()
+        ic.restore_all_no_activate()
 
     def _preview_loop(self):
         while not self.app_closed_event.is_set():
@@ -232,12 +233,14 @@ class JumpBotEngine:
             self.log("▶ 已恢复运行 (F8)", "ok")
         else:
             self.pause_event.set()
+            ic.restore_all_no_activate()
             self.set_state("paused", "已暂停")
             self.log("⏸ 已暂停 (再按 F8 恢复)", "warn")
 
     def stop(self):
         self.stop_event.set()
         self.pause_event.clear()
+        ic.restore_all_no_activate()
         self.set_state("idle", "已停止")
         self.log("⏹ 已发送停止信号", "warn")
 
@@ -649,7 +652,17 @@ class JumpBotEngine:
         # Carry over already-analyzed post-landing state to eliminate ALL duplicate CV between jumps!
         carry = None  # dict(canvas, geom, px, py, pscore, pmask, bg, fg, cur_c, score)
 
+        try:
+            self._run_loop_body(single_step, carry)
+        finally:
+            ic.restore_all_no_activate()
+            self.set_state("idle", "待机")
+            self._push_stats()
+
+    def _run_loop_body(self, single_step, carry):
         while not self.stop_event.is_set():
+            if self.pause_event.is_set():
+                ic.restore_all_no_activate()
             while self.pause_event.is_set() and not self.stop_event.is_set():
                 carry = None
                 time.sleep(0.08)
@@ -666,6 +679,7 @@ class JumpBotEngine:
                 carry = None
                 self.interruptible_sleep(0.6)
                 continue
+            ic.set_window_no_activate(hwnd, bool(self.cfg.use_background_click))
 
             t_cv0 = time.perf_counter()
             if carry is not None:
@@ -875,6 +889,3 @@ class JumpBotEngine:
             if single_step:
                 self.log("⏭ 单步测试完成", "info")
                 break
-
-        self.set_state("idle", "待机")
-        self._push_stats()
