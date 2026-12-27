@@ -441,7 +441,7 @@ class JumpBotEngine:
         alpha = (260.0 / t_ref) / (1.0 + q * t_ref)
         beta = q * alpha
         t_sec = (-alpha + math.sqrt(alpha * alpha + 4.0 * beta * d_norm)) / (2.0 * beta)
-        return max(145.0, t_sec * 1000.0 + self.cfg.b)
+        return max(95.0, t_sec * 1000.0 + self.cfg.b)
 
     def _capture_ripple_free_canvas(self, hwnd, f1, geom, p1x, p1y):
         """
@@ -742,7 +742,7 @@ class JumpBotEngine:
                 self.last_target = target
 
             d_iso = vis.iso_distance(px, py, target["tx"], target["ty"])
-            if not (68.0 <= d_iso <= 620.0):
+            if not (42.0 <= d_iso <= 620.0):
                 self.log(f"⚠️ 异常距离 d={d_iso:.1f}（可能受特效干扰），跳过本帧重检", "warn")
                 self.interruptible_sleep(0.15)
                 continue
