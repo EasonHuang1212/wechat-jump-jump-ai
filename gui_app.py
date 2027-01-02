@@ -234,7 +234,7 @@ class JumpBotGUI:
         self.var_auto_retry = tk.BooleanVar(value=True)
         self.var_auto_archive = tk.BooleanVar(value=True)
         self.var_heur_egg = tk.BooleanVar(value=True)
-        self.var_normal_wait = tk.StringVar(value="0.05")
+        self.var_normal_wait = tk.StringVar(value="0.00")
         self.var_egg_delay = tk.StringVar(value="0.30")
         self.var_egg_timeout = tk.StringVar(value="5.2")
         self.var_k = tk.StringVar(value="2.428")

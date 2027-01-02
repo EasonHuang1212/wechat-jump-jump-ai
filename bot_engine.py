@@ -65,7 +65,7 @@ class BotConfig:
         self.auto_calibrate = False
         self.auto_retry = True          # Auto-click '再玩一局' after game over!
         self.auto_archive_eggs = True   # One-shot auto-archive newly confirmed eggs & false positives!
-        self.normal_wait_s = 0.05       # Extra wait AFTER ripple ring & camera settle (~0.97s total after release!)
+        self.normal_wait_s = 0.00       # Extra wait AFTER settle (0.00 = jump immediately after CV; non-zero absorbs CV time!)
         self.egg_monitor_delay_s = 0.30 # Wait after settle before polling score for egg bonus
         self.egg_timeout_s = 5.20       # Max time to monitor score on egg block
         self.use_background_click = True
@@ -451,53 +451,109 @@ class JumpBotEngine:
         t_sec = (-alpha + math.sqrt(alpha * alpha + 4.0 * beta * d_norm)) / (2.0 * beta)
         return max(95.0, t_sec * 1000.0 + self.cfg.b)
 
-    def _capture_ripple_free_canvas(self, hwnd, f1, geom, p1x, p1y):
+    def _capture_ripple_free_canvas(self, hwnd, f1, geom, p1x, p1y, p1sc=0.90, p1mask=None, t_f1=None):
         """
-        100% MATHEMATICAL WATER RIPPLE ERASURE (4-frame min4 Temporal Filter)!
-        Because WeChat Jump Jump's white water ripple rings ('水波纹') are strictly additive-to-white
-        (I_ripple >= I_clean) and expand outward with < 50% duty cycle (~25px ring, ~32px gap,
-        moving ~30px every 80ms), taking the pixel-wise minimum of 4 static pixel-locked frames
-        spaced ~80ms apart (t = 0, 80, 160, 240ms):
-            clean = min(f1, f2, f3, f4)
-        mathematically erases 100% of 1, 2, or 3 concentric white ripple rings (plus floating '+N'
-        text and sparkles!) to 0.00 residual without blurring a single static edge or white dot!
-        The top score header (y < 200) is copied from the latest frame so dark score digits never ghost.
-        Returns (clean_canvas, latest_f, latest_geom, px, py, pscore, pmask).
+        100% MATHEMATICAL WATER RIPPLE ERASURE (4-frame min4 Temporal Filter):
+          - Deadline-paced at 95ms intervals (0, 95, 190, 285ms from actual f1 capture time t_f1)
+            so capture & detection overhead is absorbed into the interval instead of serially added.
+          - Overlaps estimate_background(f1) into the first inter-frame gap (free ~4ms) and reuses it.
+          - Uses a tight piece head/torso pixel-lock patch (<0.2ms) with automatic fallback to full
+            piece_det.detect(fi) on any movement or interference.
+          - Strict static early-exit: since static PrintWindow frames have 0 RGB noise, if the entire
+            game field (y in [200, H-60]) has < 12 pixels changing by > 4 RGB across 95ms (zero
+            ripples AND zero '+N' animation), exits early after f2/f3!
+        Returns (clean_canvas, latest_f, latest_geom, px, py, pscore, pmask, bg_est).
         """
         frames = [f1]
         latest = f1
         latest_geom = geom
-        px, py, psc, pmask = p1x, p1y, 0.90, None
+        px, py, psc, pmask = p1x, p1y, p1sc, p1mask
+        t_base = t_f1 if t_f1 is not None else time.perf_counter()
+        step_s = 0.095
+
+        def _extract_torso(frame, cx, cy):
+            h, w = frame.shape[:2]
+            y0 = max(0, int(round(cy)) - 74)
+            y1 = min(h, int(round(cy)) - 18)
+            x0 = max(0, int(round(cx)) - 22)
+            x1 = min(w, int(round(cx)) + 22)
+            if y1 - y0 >= 20 and x1 - x0 >= 16:
+                return (y0, y1, x0, x1), frame[y0:y1, x0:x1].astype(np.int16)
+            return None, None
+
+        torso_box, ref_torso = _extract_torso(f1, p1x, p1y)
+        # Overlap background estimation into the f1 -> f2 wait gap (free!)
+        bg_est = vis.estimate_background(f1)
+        bg_i16 = bg_est.astype(np.int16)
 
         for _ in range(7):
             if len(frames) >= 4:
                 break
-            if not self.interruptible_sleep(0.080):
-                break
+            next_t = t_base + len(frames) * step_s
+            rem = next_t - time.perf_counter()
+            if rem > 0.002:
+                if not self.interruptible_sleep(rem):
+                    break
+            t_cap_i = time.perf_counter()
             try:
                 fi, gi = vis.capture_window_rgb(hwnd)
             except Exception:
                 break
             if vis.is_game_over_overlay(fi):
-                return fi, fi, gi, 0.0, 0.0, 0.0, None
-            px_i, py_i, psc_i, pm_i = self.piece_det.detect(fi)
+                return fi, fi, gi, 0.0, 0.0, 0.0, None, None
             latest, latest_geom = fi, gi
-            if psc_i >= 0.70:
-                # Require exact pixel-lock (< 0.8px shift) so min4 never blurs edges!
-                if math.hypot(px_i - p1x, py_i - p1y) < 0.8:
-                    frames.append(fi)
+
+            fast_locked = False
+            if (
+                torso_box is not None
+                and fi.shape == frames[0].shape
+                and psc >= 0.72
+                and pmask is not None
+            ):
+                y0, y1, x0, x1 = torso_box
+                cur_torso = fi[y0:y1, x0:x1].astype(np.int16)
+                if float(np.mean(np.abs(cur_torso - ref_torso))) < 1.2:
+                    fast_locked = True
+
+            if fast_locked:
+                frames.append(fi)
+            else:
+                px_i, py_i, psc_i, pm_i = self.piece_det.detect(fi)
+                if psc_i >= 0.70:
+                    # Require exact pixel-lock (< 0.8px shift) so min4 never blurs edges!
+                    if math.hypot(px_i - p1x, py_i - p1y) < 0.8:
+                        frames.append(fi)
+                        px, py, psc, pmask = px_i, py_i, psc_i, pm_i
+                    else:
+                        # Camera still creeping -> reset baseline and keep collecting until 4 static frames
+                        frames = [fi]
+                        p1x, p1y = px_i, py_i
+                        px, py, psc, pmask = px_i, py_i, psc_i, pm_i
+                        t_base = t_cap_i
+                        torso_box, ref_torso = _extract_torso(fi, p1x, p1y)
+                        bg_est = vis.estimate_background(fi)
+                        bg_i16 = bg_est.astype(np.int16)
                 else:
-                    # Camera still creeping -> reset baseline and keep collecting until 4 static frames
-                    frames = [fi]
-                    p1x, p1y = px_i, py_i
-                px, py, psc, pmask = px_i, py_i, psc_i, pm_i
+                    px, py, psc, pmask = px_i, py_i, psc_i, pm_i
+                    continue
+
+            # Strict static early-exit: check entire game field y in [200, H-60] (including '+N' zone
+            # so '+N' dark ghosts are NEVER left behind on 2-frame exit!).
+            if len(frames) >= 2 and frames[-1].shape == frames[-2].shape:
+                fh = frames[-1].shape[0]
+                y_end = max(201, fh - 60)
+                d_field = np.max(
+                    np.abs(frames[-1][200:y_end].astype(np.int16) - frames[-2][200:y_end].astype(np.int16)),
+                    axis=2,
+                )
+                if int(np.count_nonzero(d_field > 4)) < 12:
+                    break
 
         if len(frames) >= 3:
-            # Fast sparse background-aware bidirectional temporal filter (~5ms instead of 160ms!):
-            #  - Compute fast pixel-wise min & max (~3ms) -> only sort the ~3% pixels that actually moved!
+            # Fast sparse background-aware bidirectional temporal filter (~4ms):
+            #  - Compute fast pixel-wise min & max (~2ms) -> only sort the ~3% pixels that actually moved!
             #  - Bright white water ripples (I > clean) -> pixel-wise min (s0) erases 100%!
             #  - Dark moving shadows / '+32' over bg (2+ frames == bg, min < bg) -> snap cleanly to s2 (bg)!
-            #  - Dark moving '+32' over blocks (above piece head, middle frames s1==s2 > s0) -> snap to s1!
             same_shape = [fk for fk in frames if fk.shape == frames[0].shape]
             if len(same_shape) >= 3:
                 f_min = same_shape[0]
@@ -525,8 +581,10 @@ class JumpBotEngine:
                     # Because a white ripple is ALWAYS strictly brighter than bg, requiring two frames
                     # to match exact bg(y) (+-8 RGB) while v0 < bg(y) - 9 makes ripple re-injection
                     # mathematically IMPOSSIBLE, while erasing 100% of dark '+32' & shadow ghosts over bg!
-                    bg_est = vis.estimate_background(latest).astype(np.int16)  # (H, 3)
-                    bg_k = bg_est[ys_c]  # (K, 3)
+                    if bg_i16.shape[0] != clean.shape[0]:
+                        bg_est = vis.estimate_background(latest)
+                        bg_i16 = bg_est.astype(np.int16)
+                    bg_k = bg_i16[ys_c]  # (K, 3)
                     v1_is_bg = np.max(np.abs(v1.astype(np.int16) - bg_k), axis=1) <= 8
                     v2_is_bg = np.max(np.abs(v2.astype(np.int16) - bg_k), axis=1) <= 8
                     v3_is_bg = np.max(np.abs(v3.astype(np.int16) - bg_k), axis=1) <= 8
@@ -549,18 +607,20 @@ class JumpBotEngine:
             clean[:200, :] = latest[:200, :]
         if pmask is None:
             px, py, psc, pmask = self.piece_det.detect(latest)
-        return clean, latest, latest_geom, px, py, psc, pmask
+        if bg_est is None or bg_est.shape[0] != clean.shape[0]:
+            bg_est = vis.estimate_background(clean)
+        return clean, latest, latest_geom, px, py, psc, pmask, bg_est
 
     def _wait_for_landing_settle(self, hwnd, pre_score=None):
         """
-        Snappy landing settle + 4-frame min4 ripple erasure:
-          - Waits 0.45s for piece flight, polls until camera is pixel-locked (elapsed >= 0.72s, move < 0.8px).
-          - Then runs 4-frame min4 temporal filter (+240ms, total ~1.00s) which mathematically
-            erases ALL white water ripple rings even during 3-ring +32 streaks!
-        Returns (clean_canvas, geom, px, py, pscore, pmask, is_game_over, settle_ms) or None if aborted.
+        Snappy landing settle + deadline-paced min4 ripple erasure:
+          - Sleeps 0.71s through piece flight & main camera pan (saving ~4 wasted early FFTs).
+          - Captures prev_pos and aligns precisely onto the 0.78s settle gate (eliminating ~30ms
+            poll overshoot), then runs 95ms deadline-paced min4 with static early-exit.
+        Returns (clean_canvas, geom, px, py, pscore, pmask, is_game_over, settle_ms, bg_est) or None.
         """
         t_rel = time.perf_counter()
-        if not self.interruptible_sleep(0.45):
+        if not self.interruptible_sleep(0.71):
             return None
 
         prev_pos = None
@@ -573,30 +633,37 @@ class JumpBotEngine:
             if self.stop_event.is_set():
                 return None
 
+            t_cap_abs = time.perf_counter()
             cur, geom = vis.capture_window_rgb(hwnd)
             if vis.is_game_over_overlay(cur):
-                return cur, geom, 0.0, 0.0, 0.0, None, True, (time.perf_counter() - t_rel) * 1000.0
+                return cur, geom, 0.0, 0.0, 0.0, None, True, (time.perf_counter() - t_rel) * 1000.0, None
 
             px, py, pscore, pmask = self.piece_det.detect(cur)
+            t_cap_elapsed = t_cap_abs - t_rel
             elapsed = time.perf_counter() - t_rel
 
             if pscore >= 0.72:
                 best_seen = (cur, geom, px, py, pscore, pmask)
                 if prev_pos is not None:
                     move = math.hypot(px - prev_pos[0], py - prev_pos[1])
-                    if elapsed >= 0.78 and pscore >= 0.74 and move < 0.8:
-                        # Camera pixel-locked -> run 4-frame min4 ripple erasure (~240ms) -> 100% ripple-free!
-                        clean, latest, latest_geom, p3x, p3y, p3sc, p3m = self._capture_ripple_free_canvas(
-                            hwnd, cur, geom, px, py
+                    if t_cap_elapsed >= 0.778 and pscore >= 0.74 and move < 0.8:
+                        # Camera pixel-locked at >=0.78s -> run deadline-paced min4 ripple erasure!
+                        clean, latest, latest_geom, p3x, p3y, p3sc, p3m, bg_est = self._capture_ripple_free_canvas(
+                            hwnd, cur, geom, px, py, p1sc=pscore, p1mask=pmask, t_f1=t_cap_abs
                         )
                         if p3sc < 0.65 or vis.is_game_over_overlay(latest):
-                            return latest, latest_geom, 0.0, 0.0, 0.0, None, True, (time.perf_counter() - t_rel) * 1000.0
-                        return clean, latest_geom, p3x, p3y, p3sc, p3m, False, (time.perf_counter() - t_rel) * 1000.0
+                            return latest, latest_geom, 0.0, 0.0, 0.0, None, True, (time.perf_counter() - t_rel) * 1000.0, None
+                        return clean, latest_geom, p3x, p3y, p3sc, p3m, False, (time.perf_counter() - t_rel) * 1000.0, bg_est
                 prev_pos = (px, py)
 
             if elapsed >= 2.10:
                 break
-            if not self.interruptible_sleep(0.028):
+            # Align right onto the 0.78s capture gate when approaching it (zero cadence overshoot!)
+            if elapsed < 0.78 and prev_pos is not None:
+                sleep_s = max(0.010, 0.780 - elapsed)
+            else:
+                sleep_s = 0.028
+            if not self.interruptible_sleep(sleep_s):
                 return None
 
         elapsed_ms = (time.perf_counter() - t_rel) * 1000.0
@@ -609,8 +676,8 @@ class JumpBotEngine:
                     if not vis.is_game_over_overlay(c_chk):
                         px2, py2, psc2, pm2 = self.piece_det.detect(c_chk)
                         if psc2 >= 0.78 and math.hypot(px2 - px, py2 - py) < 1.5:
-                            return c_chk, g_chk, px2, py2, psc2, pm2, False, (time.perf_counter() - t_rel) * 1000.0
-        return cur, geom, px, py, pscore, pmask, True, elapsed_ms
+                            return c_chk, g_chk, px2, py2, psc2, pm2, False, (time.perf_counter() - t_rel) * 1000.0, None
+        return cur, geom, px, py, pscore, pmask, True, elapsed_ms, None
 
     def _post_landing_wait_and_monitor(self, hwnd, landed_frame, landed_geom, px, py, is_egg, egg_reason):
         """
@@ -745,6 +812,7 @@ class JumpBotEngine:
             ic.set_window_no_activate(hwnd, bool(self.cfg.use_background_click))
 
             t_cv0 = time.perf_counter()
+            t_settled = None
             if carry is not None:
                 canvas = carry["canvas"]
                 geom = carry["geom"]
@@ -753,6 +821,7 @@ class JumpBotEngine:
                 fg = carry["fg"]
                 cur_c = carry["cur_c"]
                 cur_score = carry["score"]
+                t_settled = carry.get("t_settled")
                 carry = None
             else:
                 px = py = pscore = pmask = None
@@ -845,6 +914,22 @@ class JumpBotEngine:
                 self.emit("frame", image=im)
             self.set_state("running", status_txt)
 
+            # Compute-first delay absorption:
+            # Default normal_wait_s = 0.00 -> 0ms sleep (jumps the instant CV finishes!).
+            # If user manually configures normal_wait_s > 0, deduct elapsed CV time so
+            # computation latency is NEVER stacked on top of the configured wait.
+            pre_wait_ms = 0.0
+            wait_cfg = max(0.0, float(self.cfg.normal_wait_s))
+            if t_settled is not None and wait_cfg >= 0.005:
+                rem_wait = wait_cfg - (time.perf_counter() - t_settled)
+                if rem_wait >= 0.005:
+                    t_pw0 = time.perf_counter()
+                    self.set_state("running", f"补等 {rem_wait:.2f}s")
+                    if not self.interruptible_sleep(rem_wait):
+                        break
+                    pre_wait_ms = (time.perf_counter() - t_pw0) * 1000.0
+                    self.set_state("running", status_txt)
+
             # Execute jump!
             pre_score = self.last_score
             pre_canvas_ref = canvas
@@ -864,7 +949,7 @@ class JumpBotEngine:
             res = self._wait_for_landing_settle(hwnd, pre_score=pre_score)
             if res is None:
                 break
-            land_canvas, land_geom, p2x, p2y, p2score, p2mask, is_over, settle_ms = res
+            land_canvas, land_geom, p2x, p2y, p2score, p2mask, is_over, settle_ms, land_bg = res
             if is_over:
                 if pre_im_ref is None:
                     pre_im_ref = render_overlay(*pre_im_args)
@@ -882,10 +967,19 @@ class JumpBotEngine:
                         continue
                 break
 
-            # Post-landing wait (exact normal_wait_s on normal blocks, score-monitoring on egg blocks!)
-            final_canvas, final_geom, bonus_ok, bonus_delta, wait_ms = self._post_landing_wait_and_monitor(
-                hwnd, land_canvas, land_geom, p2x, p2y, target["is_egg"], target["egg_reason"]
-            )
+            # Post-landing flow:
+            #   - Normal block: skip wait here and compute immediately (0ms delay on default normal_wait_s=0.00;
+            #     any manually set normal_wait_s > 0 absorbs CV compute time right before the next jump!).
+            #   - Egg block: run real-time OCR score monitor until bonus triggers -> jump immediately!
+            if target["is_egg"]:
+                final_canvas, final_geom, bonus_ok, bonus_delta, wait_ms = self._post_landing_wait_and_monitor(
+                    hwnd, land_canvas, land_geom, p2x, p2y, True, target["egg_reason"]
+                )
+                next_t_settled = None
+            else:
+                final_canvas, final_geom = land_canvas, land_geom
+                bonus_ok, bonus_delta, wait_ms = False, 0, 0.0
+                next_t_settled = time.perf_counter()
 
             # Guard: if piece fell/tipped off during post-landing wait and Game Over appeared,
             # handle it IMMEDIATELY here (never carry a Game Over frame into the next jump!).
@@ -926,11 +1020,13 @@ class JumpBotEngine:
                 elif bonus_ok:
                     self.egg_matcher.archive_confirmed_egg(pre_canvas_ref, target["tx"], target["ty"], bonus_delta)
 
-            # Run post-landing CV EXACTLY ONCE and carry directly into next jump!
+            # Run post-landing CV EXACTLY ONCE (reusing land_bg when available) and carry directly into next jump!
             t_post = time.perf_counter()
             if final_canvas is not land_canvas:
                 p2x, p2y, p2score, p2mask = self.piece_det.detect(final_canvas)
-            final_bg = vis.estimate_background(final_canvas)
+                final_bg = vis.estimate_background(final_canvas)
+            else:
+                final_bg = land_bg if land_bg is not None else vis.estimate_background(final_canvas)
             final_score = vis.read_score(final_canvas, final_bg)
             final_fg = vis.compute_foreground_mask(final_canvas, final_bg, p2mask) if p2mask is not None else None
             post_cur_c = vis.detect_current_block_center(final_canvas, final_bg, p2x, p2y, p2mask, fg=final_fg) if final_fg is not None else None
@@ -976,14 +1072,16 @@ class JumpBotEngine:
                     "canvas": final_canvas, "geom": final_geom,
                     "px": p2x, "py": p2y, "pscore": p2score, "pmask": p2mask,
                     "bg": final_bg, "fg": final_fg, "cur_c": post_cur_c, "score": final_score,
+                    "t_settled": next_t_settled,
                 }
 
             d_str = f"+{delta_total}" if (delta_total is not None and delta_total >= 0) else str(delta_total)
             egg_done = f" 🥚+{bonus_delta}" if bonus_ok else ""
+            total_wait_ms = wait_ms + pre_wait_ms
             self.log(
                 f"R{self.rounds} #{self.jumps:03d} {pre_score}→{self.last_score}({d_str}) "
                 f"d={d_iso:5.1f} t={actual_ms:4.0f}ms [{target['method']}] "
-                f"(落稳{settle_ms:.0f}+等{wait_ms:.0f}+算{cv_ms+post_cv_ms:.0f}ms){err_str}{egg_done}",
+                f"(落稳{settle_ms:.0f}+等{total_wait_ms:.0f}+算{cv_ms+post_cv_ms:.0f}ms){err_str}{egg_done}",
                 "ok" if is_bullseye else "info",
             )
             self._push_stats()

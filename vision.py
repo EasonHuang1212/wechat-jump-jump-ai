@@ -6,7 +6,7 @@ import json
 import numpy as np
 from PIL import Image
 from scipy.signal import fftconvolve
-from scipy.ndimage import label, binary_dilation, binary_fill_holes
+from scipy.ndimage import label, binary_dilation, binary_fill_holes, find_objects
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(APP_DIR, "assets")
@@ -393,32 +393,60 @@ def compute_foreground_mask(canvas, bg, pmask):
     H, W, _ = canvas.shape
     y0, y1 = int(H * 0.19), int(H * 0.86)
     fg = np.zeros((H, W), dtype=bool)
-    c_f = canvas[y0:y1, 3:W - 3].astype(np.float32)
-    bg_3d = bg[y0:y1, None, :]
-    diff_bg = np.max(np.abs(c_f - bg_3d), axis=2)
+    c_u8 = canvas[y0:y1, 3:W - 3]
+    bg_row = bg[y0:y1]  # (Rh, 3) float32
+
+    # Exact integer-bound equivalent of max(|c_u8 - bg_row|) > 10.0 directly in uint8/int16
+    # (zero full-frame float32 allocation; 100% bit-exact!).
+    lo_thr = np.clip(np.ceil(bg_row - 10.0), 0.0, 255.0).astype(np.uint8)
+    hi_thr = np.clip(np.floor(bg_row + 10.0), 0.0, 255.0).astype(np.uint8)
+    c0, c1, c2 = c_u8[:, :, 0], c_u8[:, :, 1], c_u8[:, :, 2]
+    cand = (
+        (c0 < lo_thr[:, 0:1]) | (c0 > hi_thr[:, 0:1])
+        | (c1 < lo_thr[:, 1:2]) | (c1 > hi_thr[:, 1:2])
+        | (c2 < lo_thr[:, 2:3]) | (c2 > hi_thr[:, 2:3])
+    ) & (~pmask[y0:y1, 3:W - 3])
+
+    ys_c, xs_c = np.where(cand)
+    if len(ys_c) == 0:
+        return fg
+
+    c_cand = c_u8[ys_c, xs_c].astype(np.float32)
+    bg_cand = bg_row[ys_c]
+    diff_cand = np.max(np.abs(c_cand - bg_cand), axis=1)
+    # Guard edge case where bg_row - 10 > 255 or bg_row + 10 < 0 (already impossible in [0,255],
+    # plus exact float32 > 10.0 boundary check guarantees 0-pixel divergence even at exact .0!).
+    over10 = diff_cand > 10.0
+    if not np.all(over10):
+        ys_c = ys_c[over10]
+        xs_c = xs_c[over10]
+        c_cand = c_cand[over10]
+        bg_cand = bg_cand[over10]
+        diff_cand = diff_cand[over10]
+        if len(ys_c) == 0:
+            return fg
 
     # Exact Three.js ground shadow is 0.70 * bg (within +-4.5 RGB).
     # IMPORTANT: Do NOT use a wide proportional-grey band [0.65..1.02], because on a neutral
     # grey background that erases medium-grey blocks like WUYU/JUTO!
-    shadow_rgb = 0.70 * bg_3d
-    diff_sh = np.max(np.abs(c_f - shadow_rgb), axis=2)
-    is_shadow = (diff_sh <= 4.5)
+    is_shadow = np.max(np.abs(c_cand - 0.70 * bg_cand), axis=1) <= 4.5
 
     # Exact optical Three.js translucent white water ripple over background:
     #   c = (1 - alpha) * bg + alpha * 255 = bg + alpha * (255 - bg)
     # Chroma-aware caps preserve light-grey blocks on neutral-grey backgrounds while erasing 100%
     # of faint residual water-ripple rings on all colored backgrounds (even on a single raw frame!).
-    d_w = 255.0 - bg_3d
-    denom = np.sum(d_w * d_w, axis=2) + 1e-6
-    alpha = np.sum((c_f - bg_3d) * d_w, axis=2) / denom
-    pred_rip = bg_3d + alpha[:, :, None] * d_w
-    err_rip = np.max(np.abs(c_f - pred_rip), axis=2)
-    bg_chroma = np.max(bg_3d, axis=2) - np.min(bg_3d, axis=2)
+    d_w = 255.0 - bg_cand
+    denom = np.sum(d_w * d_w, axis=1) + 1e-6
+    alpha = np.sum((c_cand - bg_cand) * d_w, axis=1) / denom
+    pred_rip = bg_cand + alpha[:, None] * d_w
+    err_rip = np.max(np.abs(c_cand - pred_rip), axis=1)
+    bg_chroma = np.max(bg_cand, axis=1) - np.min(bg_cand, axis=1)
     alpha_max = np.where(bg_chroma >= 10.0, 0.52, 0.30)
     diff_cap = np.where(bg_chroma >= 10.0, 52.0, 22.0)
-    is_ripple = (alpha >= 0.04) & (alpha <= alpha_max) & (err_rip <= 3.5) & (diff_bg <= diff_cap)
+    is_ripple = (alpha >= 0.04) & (alpha <= alpha_max) & (err_rip <= 3.5) & (diff_cand <= diff_cap)
 
-    fg[y0:y1, 3:W - 3] = (diff_bg > 10.0) & (~is_shadow) & (~is_ripple) & (~pmask[y0:y1, 3:W - 3])
+    keep = (~is_shadow) & (~is_ripple)
+    fg[y0 + ys_c[keep], 3 + xs_c[keep]] = True
     return fg
 
 
@@ -843,57 +871,68 @@ def detect_target_block(canvas, bg, px, py, pmask, egg_matcher=None, use_heurist
         raise RuntimeError("No target foreground found!")
 
     # Reject thin ripple-ring arcs (bh < 45px, e.g. 144233 white ripple arc bh=21px!) and text fragments (area < 900)
+    # Single-pass C-level find_objects(lbl) avoids O(n*H*W) full-frame scans!
+    objs = find_objects(lbl)
     best_comp = None
     best_top_y = 1e9
-    for i in range(1, n + 1):
-        ys, xs = np.where(lbl == i)
-        if len(xs) < 900:
+    for i, sl in enumerate(objs, start=1):
+        if sl is None:
             continue
-        bh = int(ys.max() - ys.min() + 1)
-        bw = int(xs.max() - xs.min() + 1)
+        sy, sx = sl
+        bh = sy.stop - sy.start
+        bw = sx.stop - sx.start
         if bh < 44 or bw < 24:
             continue
-        top_y = int(ys.min()) + y_roi0
-        # Real target block center is always >= 48px horizontally away from piece foot
-        cx_c = float(xs.mean())
+        top_y = sy.start + y_roi0
+        if top_y >= py or top_y >= best_top_y:
+            continue
+        sub_mask = (lbl[sl] == i)
+        if int(sub_mask.sum()) < 900:
+            continue
+        # Real target block center is always >= 42px horizontally away from piece foot
+        xs_local = np.where(sub_mask)[1]
+        cx_c = float(sx.start) + float(xs_local.mean())
         if abs(cx_c - px) < 42.0:
             continue
-        if top_y < py and top_y < best_top_y:
+        best_top_y = top_y
+        best_comp = i
+
+    if best_comp is None:
+        # Relaxed fallback if a tiny distant block has smaller area
+        for i, sl in enumerate(objs, start=1):
+            if sl is None:
+                continue
+            sy, sx = sl
+            if (sy.stop - sy.start) < 32:
+                continue
+            top_y = sy.start + y_roi0
+            if top_y >= py or top_y >= best_top_y:
+                continue
+            if int((lbl[sl] == i).sum()) < 300:
+                continue
             best_top_y = top_y
             best_comp = i
 
     if best_comp is None:
-        # Relaxed fallback if a tiny distant block has smaller area
-        for i in range(1, n + 1):
-            ys, xs = np.where(lbl == i)
-            if len(xs) < 300:
-                continue
-            bh = int(ys.max() - ys.min() + 1)
-            if bh < 32:
-                continue
-            top_y = int(ys.min()) + y_roi0
-            if top_y < py and top_y < best_top_y:
-                best_top_y = top_y
-                best_comp = i
-
-    if best_comp is None:
         raise RuntimeError("No valid target component found!")
 
-    comp_sub = (lbl == best_comp)
-    cys_sub, cxs = np.where(comp_sub)
-    cys = cys_sub + y_roi0
+    sl_best = objs[best_comp - 1]
+    sy_b, sx_b = sl_best
+    sub_b = (lbl[sl_best] == best_comp)
 
-    top_y = int(cys.min())
-    top_xs = cxs[cys <= top_y + 2]
+    top_y = sy_b.start + y_roi0
+    top_xs = np.where(sub_b[:min(3, sub_b.shape[0])])[1] + sx_b.start
     top_x = float(np.median(top_xs))
 
     max_scan_y = min(y_roi1 - 1, top_y + 200)
     row_left, row_right = {}, {}
-    for y in range(top_y, max_scan_y):
-        xs_y = np.where(comp_sub[y - y_roi0])[0]
+    scan_rows = min(sub_b.shape[0], max_scan_y - top_y)
+    for dy in range(scan_rows):
+        xs_y = np.where(sub_b[dy])[0]
         if len(xs_y) > 0:
-            row_left[y] = int(xs_y[0])
-            row_right[y] = int(xs_y[-1])
+            y_abs = top_y + dy
+            row_left[y_abs] = int(xs_y[0]) + sx_b.start
+            row_right[y_abs] = int(xs_y[-1]) + sx_b.start
 
     upper_ys = [y for y in sorted(row_right.keys()) if y <= min(top_y + 150, int(py + 5))]
     if not upper_ys:
